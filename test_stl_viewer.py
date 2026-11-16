@@ -4,10 +4,20 @@ from pathlib import Path
 
 import vtk
 
-from stl_viewer import apply_motion, load_mesh
+from stl_viewer import apply_motion, load_mesh, load_model
 
 
 class MeshLoadingTests(unittest.TestCase):
+    def test_model_loader_dispatches_openrocket_files(self):
+        xml = """<openrocket><rocket><subcomponents><stage><subcomponents>
+          <bodytube><length>0.2</length><radius>0.01</radius><thickness>0.001</thickness></bodytube>
+        </subcomponents></stage></subcomponents></rocket></openrocket>"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rocket.ork"
+            path.write_text(xml, encoding="utf-8")
+            actor = load_model(path)
+        self.assertGreater(actor.GetMapper().GetInput().GetNumberOfCells(), 0)
+
     def test_decimation_is_optional_and_reduces_triangles(self):
         source = vtk.vtkSphereSource()
         source.SetThetaResolution(24)

@@ -9,3 +9,6 @@ hand_calibration.json
 *.iges
 *.igs
 *.obj
+
+# OpenRocket files
+*.ork

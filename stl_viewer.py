@@ -11,6 +11,7 @@ import numpy as np
 import vtk
 
 from pose_recognition import DEFAULT_CALIBRATION, GestureMotion, GestureRecognizer, TrackingWorker
+from ork_importer import load_ork
 
 
 def load_mesh(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
@@ -45,6 +46,12 @@ def load_mesh(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
     return actor
 
 
+def load_model(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
+    if path.suffix.lower() == ".ork":
+        return load_ork(path, reduction)
+    return load_mesh(path, reduction)
+
+
 def apply_motion(renderer: vtk.vtkRenderer, actor: vtk.vtkActor,
                  mode: str, delta: tuple[float, ...]) -> None:
     if mode == "rotate":
@@ -75,10 +82,10 @@ def apply_motion(renderer: vtk.vtkRenderer, actor: vtk.vtkActor,
     renderer.ResetCameraClippingRange()
 
 
-def run(stl_path: Path, model_path: Path, camera_index: int, calibration_path: Path,
+def run(model_file: Path, model_path: Path, camera_index: int, calibration_path: Path,
         smoothing: float = 0.3, stable_frames: int = 2, reduction: float = 0.0) -> None:
     motion = GestureMotion(smoothing, stable_frames)
-    actor = load_mesh(stl_path, reduction)
+    actor = load_model(model_file, reduction)
     tracker = GestureRecognizer(model_path, camera_index)
     worker = None
     try:
@@ -88,7 +95,7 @@ def run(stl_path: Path, model_path: Path, camera_index: int, calibration_path: P
         renderer.SetBackground(0.09, 0.11, 0.15)
         renderer.AddActor(actor)
         window = vtk.vtkRenderWindow()
-        window.SetWindowName("STL hand viewer")
+        window.SetWindowName("Hand-controlled 3D viewer")
         window.SetSize(900, 700)
         window.AddRenderer(renderer)
         interactor = vtk.vtkRenderWindowInteractor()
@@ -160,7 +167,7 @@ def run(stl_path: Path, model_path: Path, camera_index: int, calibration_path: P
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stl", type=Path, help="STL mesh to display")
+    parser.add_argument("model_file", type=Path, help="STL mesh or OpenRocket .ork file to display")
     parser.add_argument("--model", type=Path, default=Path("hand_landmarker.task"),
                         help="MediaPipe hand landmarker model (default: hand_landmarker.task)")
     parser.add_argument("--camera", type=int, default=0, help="OpenCV camera index (default: 0)")
@@ -174,7 +181,7 @@ def main() -> int:
                         help="Fraction of STL triangles to remove, from 0 to less than 1 (default: 0)")
     args = parser.parse_args()
     try:
-        run(args.stl, args.model, args.camera, args.calibration,
+        run(args.model_file, args.model, args.camera, args.calibration,
             args.smoothing, args.stable_frames, args.decimate)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

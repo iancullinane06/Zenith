@@ -1,7 +1,8 @@
-# Hand-controlled STL viewer
+# Hand-controlled 3D viewer
 
 A webcam and MediaPipe track up to two hands. An SVM learns three hand poses
-from your calibration samples; VTK displays an STL mesh.
+from your calibration samples; VTK displays an STL mesh or a generated model
+from an OpenRocket `.ork` design.
 
 ## Setup (Windows)
 
@@ -12,6 +13,8 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" -OutFile "hand_landmarker.task"
 .\.venv\Scripts\python.exe stl_viewer.py "C:\path\to\model.stl"
+# Or:
+.\.venv\Scripts\python.exe stl_viewer.py "C:\path\to\rocket.ork"
 ```
 
 The model download is Google's official MediaPipe hand landmarker. It is not
@@ -48,7 +51,7 @@ increase; the webcam window must have keyboard focus.
 ## Controls
 
 * One pinching hand: move the hand to rotate the object.
-* Two pinching hands: move hands apart to zoom in, together to zoom out.
+* Two pinching hands: move hands apart to zoom out, together to zoom in.
 * One closed fist: move the hand to pan the view.
 * An open hand does not control the object. Release or change pose to stop;
   conflicting gestures are ignored.
@@ -96,8 +99,21 @@ extension DLL, ask your administrator to permit the required libraries. The
 viewer requires VTK, and calibration requires scikit-learn. A webcam, desktop
 session and graphics support are also required.
 
-To run the gesture unit tests:
+To run the unit tests:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_pose_recognition test_stl_viewer
+.\.venv\Scripts\python.exe -m unittest -v test_pose_recognition test_stl_viewer test_ork_importer
 ```
+
+## OpenRocket models
+
+Open `.ork` files directly to generate navigable geometry for body tubes, nose
+cones, motor tubes, centering rings, bulkheads, and trapezoidal, elliptical, and
+freeform fin sets. Component dimensions and positions are read from the XML
+design inside the OpenRocket archive; plain XML design files are also accepted.
+Missing `auto` radii are inferred from the containing tube or nearby supported
+components when possible, including cached values stored as `auto <value>`.
+The import is currently a read-only visual model, not an editable parametric
+CAD document, and does not export STEP or other CAD formats. Other OpenRocket
+component types are skipped. Fin sets are shown as flat-sided solids; airfoil
+cross-sections and fillets are not modeled.
