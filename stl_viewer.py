@@ -4,15 +4,18 @@ import argparse
 import math
 from pathlib import Path
 import sys
+import time
 
 import cv2
 import numpy as np
 import vtk
 
-from pose_recognition import DEFAULT_CALIBRATION, GestureMotion, GestureRecognizer
+from pose_recognition import DEFAULT_CALIBRATION, GestureMotion, GestureRecognizer, TrackingWorker
 
 
-def load_mesh(path: Path) -> vtk.vtkActor:
+def load_mesh(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
+    if not math.isfinite(reduction) or not 0 <= reduction < 1:
+        raise ValueError("Mesh reduction must be at least 0 and less than 1.")
     if not path.is_file():
         raise FileNotFoundError(f"STL file not found: {path}")
     reader = vtk.vtkSTLReader()
@@ -21,6 +24,16 @@ def load_mesh(path: Path) -> vtk.vtkActor:
     mesh = reader.GetOutput()
     if mesh is None or mesh.GetNumberOfPoints() == 0 or mesh.GetNumberOfCells() == 0:
         raise ValueError(f"STL file contains no readable triangles: {path}")
+    if reduction:
+        original_count = mesh.GetNumberOfCells()
+        decimator = vtk.vtkQuadricDecimation()
+        decimator.SetInputData(mesh)
+        decimator.SetTargetReduction(reduction)
+        decimator.Update()
+        mesh = decimator.GetOutput()
+        if mesh is None or mesh.GetNumberOfCells() == 0:
+            raise ValueError("Mesh reduction produced no triangles.")
+        print(f"Mesh triangles: {original_count} -> {mesh.GetNumberOfCells()}")
     mapper = vtk.vtkPolyDataMapper()
     mapper.SetInputData(mesh)
     actor = vtk.vtkActor()
@@ -62,9 +75,12 @@ def apply_motion(renderer: vtk.vtkRenderer, actor: vtk.vtkActor,
     renderer.ResetCameraClippingRange()
 
 
-def run(stl_path: Path, model_path: Path, camera_index: int, calibration_path: Path) -> None:
-    actor = load_mesh(stl_path)
+def run(stl_path: Path, model_path: Path, camera_index: int, calibration_path: Path,
+        smoothing: float = 0.3, stable_frames: int = 2, reduction: float = 0.0) -> None:
+    motion = GestureMotion(smoothing, stable_frames)
+    actor = load_mesh(stl_path, reduction)
     tracker = GestureRecognizer(model_path, camera_index)
+    worker = None
     try:
         if not tracker.calibration_menu(calibration_path):
             return
@@ -81,35 +97,64 @@ def run(stl_path: Path, model_path: Path, camera_index: int, calibration_path: P
         renderer.ResetCamera()
         window.Render()
         interactor.Initialize()
-        motion = GestureMotion()
         errors: list[Exception] = []
+        worker = TrackingWorker(tracker)
+        worker.start()
+        sequence = 0
+        generation = None
+        render_ms = 0.0
+        stale = False
 
         def on_timer(_object: object, _event: str) -> None:
+            nonlocal sequence, generation, render_ms, stale
             try:
-                frame, hands, _features = tracker.read()
-                tracker.draw(frame, hands)
-                result = motion.update(hands)
-                mode = result[0] if result else "idle"
-                if result:
-                    apply_motion(renderer, actor, *result)
-                cv2.putText(frame, f"{mode} | Q: quit", (10, 25),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-                cv2.imshow("Hand controls", frame)
+                snapshot = worker.latest()
+                if snapshot is not None and time.monotonic() - snapshot.captured_at > 0.35:
+                    if not stale:
+                        motion.reset()
+                        stale = True
+                        frame = snapshot.frame.copy()
+                        cv2.putText(frame, "Tracking stalled - motion paused", (10, 25),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                        cv2.imshow("Hand controls", frame)
+                elif snapshot is not None and snapshot.sequence != sequence:
+                    sequence = snapshot.sequence
+                    if stale or snapshot.generation != generation:
+                        motion.reset()
+                    stale = False
+                    generation = snapshot.generation
+                    frame = snapshot.frame.copy()
+                    tracker.draw(frame, snapshot.hands)
+                    result = motion.update(snapshot.hands)
+                    mode = result[0] if result else "idle"
+                    if result:
+                        apply_motion(renderer, actor, *result)
+                        start = time.perf_counter()
+                        window.Render()
+                        render_ms = (time.perf_counter() - start) * 1000
+                    cv2.putText(frame, f"{mode} | Q: quit", (10, 25),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                    cv2.putText(frame, f"Tracking {snapshot.tracking_ms:.0f} ms "
+                                f"({snapshot.fps:.1f} FPS) | Render {render_ms:.0f} ms",
+                                (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                                (255, 255, 255), 1, cv2.LINE_AA)
+                    cv2.imshow("Hand controls", frame)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27) or cv2.getWindowProperty("Hand controls", cv2.WND_PROP_VISIBLE) < 1:
                     interactor.TerminateApp()
                     return
-                window.Render()
             except Exception as exc:
                 errors.append(exc)
                 interactor.TerminateApp()
 
         interactor.AddObserver("TimerEvent", on_timer)
-        interactor.CreateRepeatingTimer(30)
+        interactor.CreateRepeatingTimer(15)
         interactor.Start()
         if errors:
             raise RuntimeError("Hand tracking or rendering failed.") from errors[0]
     finally:
+        if worker is not None:
+            worker.stop()
         tracker.close()
 
 
@@ -121,9 +166,16 @@ def main() -> int:
     parser.add_argument("--camera", type=int, default=0, help="OpenCV camera index (default: 0)")
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION,
                         help="Calibration data file (default: hand_calibration.json beside the scripts)")
+    parser.add_argument("--smoothing", type=float, default=0.3,
+                        help="Motion smoothing: 0 < value <= 1; smaller is steadier (default: 0.3)")
+    parser.add_argument("--stable-frames", type=int, default=2,
+                        help="Matching frames before motion is activated (default: 2)")
+    parser.add_argument("--decimate", type=float, default=0.0,
+                        help="Fraction of STL triangles to remove, from 0 to less than 1 (default: 0)")
     args = parser.parse_args()
     try:
-        run(args.stl, args.model, args.camera, args.calibration)
+        run(args.stl, args.model, args.camera, args.calibration,
+            args.smoothing, args.stable_frames, args.decimate)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

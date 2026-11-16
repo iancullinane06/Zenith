@@ -58,6 +58,37 @@ motions work best; tracking can vary with lighting and occlusion. Focus the
 webcam window and press **Q** or Escape to exit, or close the viewer. The VTK
 window also supports its usual mouse controls.
 
+## Smoothness and performance
+
+Tracking runs on a separate worker; the viewer uses its newest frame instead of
+building up a queue. The webcam window shows tracking time (camera read,
+MediaPipe and classification), tracking FPS and the latest motion-render time.
+Times vary with your camera, computer and mesh; render time is not total
+end-to-end latency. If tracking stalls, motion pauses after 350 ms and must
+re-engage when fresh frames arrive.
+
+The viewer smooths positions and zoom distance and waits for two matching
+viewer updates before moving. Any detected gesture change or tracking loss
+immediately resets motion, including changes between displayed frames.
+Optional settings:
+
+```powershell
+.\.venv\Scripts\python.exe stl_viewer.py "C:\path\to\model.stl" --smoothing 0.2 --stable-frames 2 --decimate 0.5
+```
+
+* `--smoothing`: from greater than 0 to 1; default `0.3`. Lower values reduce
+  jitter but add lag. `1` disables smoothing.
+* `--stable-frames`: matching viewer updates needed to engage; default `2`.
+  Larger values resist false activations but delay movement. `1` is quickest.
+* `--decimate`: fraction of triangles to remove, from `0` (default, original
+  mesh) to less than `1`. For example, `0.5` targets a 50% reduction. This
+  can change shape and details and may not reach the exact target. The original
+  STL is never modified.
+
+If tracking time is high, use good lighting, keep hands visible and reduce
+other CPU load. If render time is high, try mesh decimation. Live interaction
+is hardware-dependent, so tune these settings with your own camera and model.
+
 ## Troubleshooting
 
 If Windows reports that an application-control policy blocked a Python
@@ -68,5 +99,5 @@ session and graphics support are also required.
 To run the gesture unit tests:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_pose_recognition
+.\.venv\Scripts\python.exe -m unittest -v test_pose_recognition test_stl_viewer
 ```

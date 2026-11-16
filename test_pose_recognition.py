@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +15,7 @@ from pose_recognition import (
     GestureMotion,
     GestureRecognizer,
     Hand,
+    TrackingWorker,
     landmark_features,
 )
 
@@ -23,7 +26,7 @@ def hand(gesture, x, y, identity="Left"):
 
 class GestureMotionTests(unittest.TestCase):
     def setUp(self):
-        self.motion = GestureMotion()
+        self.motion = GestureMotion(smoothing=1, stable_frames=1)
 
     def test_rotate_pan_and_reset(self):
         self.assertIsNone(self.motion.update([hand("pinch", 0.2, 0.3)]))
@@ -52,6 +55,69 @@ class GestureMotionTests(unittest.TestCase):
         self.assertIsNone(self.motion.update([hand("pinch", 0.8, 0.3)]))
         self.assertIsNone(self.motion.update([hand("pinch", 0.8, 0.3, "Right")]))
         self.assertIsNone(self.motion.update([hand("open", 0.8, 0.3)]))
+
+    def test_smoothing_and_stability_reset_on_release(self):
+        motion = GestureMotion(smoothing=0.3, stable_frames=2)
+        self.assertIsNone(motion.update([hand("pinch", 0.2, 0.3)]))
+        self.assertIsNone(motion.update([hand("pinch", 0.2, 0.3)]))
+        mode, delta = motion.update([hand("pinch", 0.3, 0.3)])
+        self.assertEqual(mode, "rotate")
+        np.testing.assert_allclose(delta, (0.03, 0))
+        self.assertIsNone(motion.update([hand("open", 0.3, 0.3)]))
+        self.assertIsNone(motion.update([hand("pinch", 0.3, 0.3)]))
+        self.assertIsNone(motion.update([hand("pinch", 0.3, 0.3)]))
+        _, delta = motion.update([hand("pinch", 0.31, 0.3)])
+        np.testing.assert_allclose(delta, (0.003, 0))
+
+    def test_large_raw_jump_does_not_get_hidden_by_filter(self):
+        motion = GestureMotion(smoothing=0.1, stable_frames=1)
+        motion.update([hand("pinch", 0.1, 0.3)])
+        self.assertIsNone(motion.update([hand("pinch", 0.3, 0.3)]))
+        self.assertIsNone(motion.update([hand("pinch", 0.31, 0.3)]))
+
+    def test_invalid_configuration(self):
+        for value in (0, -1, 1.1, float("nan")):
+            with self.assertRaises(ValueError):
+                GestureMotion(smoothing=value)
+        with self.assertRaises(ValueError):
+            GestureMotion(stable_frames=0)
+
+
+class TrackingWorkerTests(unittest.TestCase):
+    def test_newest_frame_and_intervening_release_generation(self):
+        finished = threading.Event()
+        class Tracker:
+            def __init__(self):
+                self.index = 0
+
+            def read(self):
+                frames = [[hand("pinch", 0.1, 0.2)], [],
+                          [hand("pinch", 0.2, 0.2)]]
+                if self.index >= len(frames):
+                    finished.wait(2)
+                    raise RuntimeError("end of test")
+                hands = frames[self.index]
+                self.index += 1
+                return np.zeros((2, 2, 3), dtype=np.uint8), hands, []
+
+        worker = TrackingWorker(Tracker())
+        worker.start()
+        deadline = time.monotonic() + 2
+        snapshot = None
+        try:
+            while time.monotonic() < deadline:
+                snapshot = worker.latest()
+                if snapshot and snapshot.sequence == 3:
+                    break
+                time.sleep(0.005)
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(snapshot.sequence, 3)
+            self.assertEqual(snapshot.generation, 3)
+        finally:
+            finished.set()
+            worker.stop()
+        with self.assertRaisesRegex(RuntimeError, "Hand tracking failed"):
+            worker.latest()
 
 
 class FeatureAndClassifierTests(unittest.TestCase):

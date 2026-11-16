@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 
 import cv2
@@ -33,8 +34,20 @@ class Hand:
 class GestureMotion:
     """Convert successive matching gestures into bounded incremental motion."""
 
-    def __init__(self) -> None:
-        self.anchor = None
+    def __init__(self, smoothing: float = 0.3, stable_frames: int = 2) -> None:
+        if not math.isfinite(smoothing) or not 0 < smoothing <= 1:
+            raise ValueError("Smoothing must be greater than 0 and at most 1.")
+        if stable_frames < 1:
+            raise ValueError("Stable frames must be at least 1.")
+        self.smoothing = smoothing
+        self.stable_frames = stable_frames
+        self.reset()
+
+    def reset(self) -> None:
+        self.key = None
+        self.count = 0
+        self.filtered = None
+        self.raw = None
 
     def update(self, hands: list[Hand]) -> tuple[str, tuple[float, ...]] | None:
         pinches = [hand for hand in hands if hand.gesture == "pinch"]
@@ -48,18 +61,95 @@ class GestureMotion:
         elif len(fists) == 1 and not pinches:
             mode, active, value = "pan", fists, fists[0].position
         else:
-            self.anchor = None
+            self.reset()
             return None
 
         key = (mode, tuple(hand.identity for hand in active))
-        previous = self.anchor
-        self.anchor = (key, value)
-        if previous is None or previous[0] != key:
+        if self.key != key:
+            self.key = key
+            self.count = 1
+            self.filtered = value
+            self.raw = value
             return None
-        delta = tuple(current - old for current, old in zip(value, previous[1]))
-        if any(abs(component) > 0.12 for component in delta):
+        if any(abs(current - old) > 0.12 for current, old in zip(value, self.raw)):
+            self.reset()
             return None
+        self.raw = value
+        self.count += 1
+        if self.count <= self.stable_frames:
+            self.filtered = value
+            return None
+        filtered = tuple(old + self.smoothing * (current - old)
+                         for current, old in zip(value, self.filtered))
+        delta = tuple(current - old for current, old in zip(filtered, self.filtered))
+        self.filtered = filtered
         return mode, delta
+
+
+@dataclass(frozen=True)
+class TrackingSnapshot:
+    sequence: int
+    generation: int
+    captured_at: float
+    tracking_ms: float
+    fps: float
+    frame: np.ndarray
+    hands: list[Hand]
+
+
+class TrackingWorker:
+    """Track every camera frame and publish only the newest result."""
+
+    def __init__(self, tracker: "GestureRecognizer") -> None:
+        self.tracker = tracker
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.snapshot: TrackingSnapshot | None = None
+        self.error: Exception | None = None
+        self.thread = threading.Thread(target=self._run, name="hand-tracking", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def _run(self) -> None:
+        sequence = 0
+        generation = 0
+        signature = None
+        last_time = None
+        fps = 0.0
+        try:
+            while not self.stop_event.is_set():
+                start = time.monotonic()
+                frame, hands, _ = self.tracker.read()
+                now = time.monotonic()
+                current = tuple(sorted((hand.identity, hand.gesture) for hand in hands))
+                if current != signature:
+                    generation += 1
+                    signature = current
+                if last_time is not None and now > last_time:
+                    instantaneous = 1.0 / (now - last_time)
+                    fps = instantaneous if fps == 0 else 0.2 * instantaneous + 0.8 * fps
+                last_time = now
+                sequence += 1
+                snapshot = TrackingSnapshot(sequence, generation, now,
+                                            (now - start) * 1000, fps, frame, hands)
+                with self.lock:
+                    self.snapshot = snapshot
+        except Exception as exc:
+            with self.lock:
+                self.error = exc
+
+    def latest(self) -> TrackingSnapshot | None:
+        with self.lock:
+            if self.error is not None:
+                raise RuntimeError("Hand tracking failed.") from self.error
+            return self.snapshot
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.thread.join(timeout=3)
+        if self.thread.is_alive():
+            raise RuntimeError("Camera tracking did not stop within 3 seconds.")
 
 
 def landmark_features(landmarks: object) -> np.ndarray:
