@@ -17,10 +17,10 @@ from mediapipe.tasks.python import vision
 
 
 GESTURES = ("open", "pinch", "fist")
-SAMPLES_PER_GESTURE = 30
+SAMPLES_PER_GESTURE = 256
 FEATURE_COUNT = 210
 CALIBRATION_VERSION = 1
-DEFAULT_CALIBRATION = Path(__file__).resolve().parent / "hand_calibration.json"
+DEFAULT_CALIBRATION = Path(__file__).resolve().parents[1] / "assets" / "hand_calibration.json"
 
 
 @dataclass(frozen=True)
@@ -100,7 +100,7 @@ class TrackingSnapshot:
 class TrackingWorker:
     """Track every camera frame and publish only the newest result."""
 
-    def __init__(self, tracker: "GestureRecognizer") -> None:
+    def __init__(self, tracker: "GestureRecogniser") -> None:
         self.tracker = tracker
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -164,7 +164,7 @@ def landmark_features(landmarks: object) -> np.ndarray:
     return np.linalg.norm(points[rows] - points[columns], axis=1) / scale
 
 
-class GestureRecognizer:
+class GestureRecogniser:
     def __init__(self, model_path: Path, camera_index: int = 0):
         if not model_path.is_file():
             raise FileNotFoundError(f"MediaPipe model not found: {model_path}")

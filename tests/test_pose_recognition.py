@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from pose_recognition import (
+from zenith.pose_recognition import (
     GESTURES,
     SAMPLES_PER_GESTURE,
     GestureMotion,
@@ -201,9 +201,9 @@ class CalibrationPersistenceTests(unittest.TestCase):
             path.write_text("saved", encoding="utf-8")
             with patch.object(self.recognizer, "read", return_value=(np.zeros((100, 500, 3), dtype=np.uint8), [], [])), \
                  patch.object(self.recognizer, "load_calibration") as load, \
-                 patch("pose_recognition.cv2.imshow"), \
-                 patch("pose_recognition.cv2.waitKey", return_value=ord("s")), \
-                 patch("pose_recognition.cv2.getWindowProperty", return_value=1):
+                 patch("zenith.pose_recognition.cv2.imshow"), \
+                 patch("zenith.pose_recognition.cv2.waitKey", return_value=ord("s")), \
+                 patch("zenith.pose_recognition.cv2.getWindowProperty", return_value=1):
                 self.assertTrue(self.recognizer.calibration_menu(path))
             load.assert_called_once_with(path)
 
@@ -213,9 +213,9 @@ class CalibrationPersistenceTests(unittest.TestCase):
             path.write_text("old calibration", encoding="utf-8")
             with patch.object(self.recognizer, "read", return_value=(np.zeros((100, 500, 3), dtype=np.uint8), [], [])), \
                  patch.object(self.recognizer, "calibrate", return_value=False), \
-                 patch("pose_recognition.cv2.imshow"), \
-                 patch("pose_recognition.cv2.waitKey", side_effect=[ord("c"), ord("q")]), \
-                 patch("pose_recognition.cv2.getWindowProperty", return_value=1):
+                 patch("zenith.pose_recognition.cv2.imshow"), \
+                 patch("zenith.pose_recognition.cv2.waitKey", side_effect=[ord("c"), ord("q")]), \
+                 patch("zenith.pose_recognition.cv2.getWindowProperty", return_value=1):
                 self.assertFalse(self.recognizer.calibration_menu(path))
             self.assertEqual(path.read_text(encoding="utf-8"), "old calibration")
 
@@ -224,9 +224,9 @@ class CalibrationPersistenceTests(unittest.TestCase):
             path = Path(directory) / "calibration.json"
             with patch.object(self.recognizer, "read", return_value=(np.zeros((100, 500, 3), dtype=np.uint8), [], [])), \
                  patch.object(self.recognizer, "calibrate", return_value=True), \
-                 patch("pose_recognition.cv2.imshow"), \
-                 patch("pose_recognition.cv2.waitKey", return_value=ord("c")), \
-                 patch("pose_recognition.cv2.getWindowProperty", return_value=1):
+                 patch("zenith.pose_recognition.cv2.imshow"), \
+                 patch("zenith.pose_recognition.cv2.waitKey", return_value=ord("c")), \
+                 patch("zenith.pose_recognition.cv2.getWindowProperty", return_value=1):
                 self.assertTrue(self.recognizer.calibration_menu(path))
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["version"], 1)
 

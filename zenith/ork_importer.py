@@ -1,6 +1,7 @@
 """Import a supported subset of OpenRocket designs as VTK geometry."""
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
@@ -9,6 +10,32 @@ import vtk
 
 
 _SEGMENTS = 64
+_COMPONENT_COLORS = {
+    "bodytube": (150, 150, 155),
+    "nosecone": (70, 145, 235),
+    "trapezoidfinset": (155, 95, 220),
+    "ellipticalfinset": (155, 95, 220),
+    "freeformfinset": (155, 95, 220),
+}
+_DEFAULT_COLOR = (185, 185, 190)
+
+
+@dataclass
+class ComponentAppearance:
+    name: str
+    tag: str
+    start: int
+    count: int
+    color: tuple[int, int, int]
+
+
+def set_component_color(actor: vtk.vtkActor, component: ComponentAppearance,
+                        color: tuple[int, int, int]) -> None:
+    colors = actor.GetMapper().GetInput().GetCellData().GetScalars()
+    for cell in range(component.start, component.start + component.count):
+        colors.SetTuple3(cell, *color)
+    colors.Modified()
+    component.color = color
 
 
 class _MeshBuilder:
@@ -61,6 +88,23 @@ class _MeshBuilder:
                 center_end = (x, y, z + length)
                 self.triangle(center_start, outer_start[next_index], outer_start[index])
                 self.triangle(center_end, outer_end[index], outer_end[next_index])
+
+    def tapered_tube(self, fore_radius: float, aft_radius: float, thickness: float,
+                     length: float, z: float, x: float, y: float) -> None:
+        outer_start = self.ring(fore_radius, z, x, y)
+        outer_end = self.ring(aft_radius, z + length, x, y)
+        inner_start = self.ring(fore_radius - thickness, z, x, y)
+        inner_end = self.ring(aft_radius - thickness, z + length, x, y)
+        for index in range(_SEGMENTS):
+            next_index = (index + 1) % _SEGMENTS
+            self.quad(outer_start[index], outer_start[next_index],
+                      outer_end[next_index], outer_end[index])
+            self.quad(inner_start[next_index], inner_start[index],
+                      inner_end[index], inner_end[next_index])
+            self.quad(outer_start[next_index], outer_start[index],
+                      inner_start[index], inner_start[next_index])
+            self.quad(outer_end[index], outer_end[next_index],
+                      inner_end[next_index], inner_end[index])
 
     def nose_cone(self, radius: float, length: float, z: float, x: float, y: float,
                   shape: str, parameter: float) -> None:
@@ -148,9 +192,9 @@ def _nose_profile(shape: str, fraction: float, parameter: float) -> float:
         # Tangent-ogive profile with the specified base radius and length.
         radius_ratio = max(parameter, 1e-6)
         nose_radius = (1 + radius_ratio * radius_ratio) / (2 * radius_ratio)
-        return math.sqrt(max(0.0, nose_radius ** 2 - (1 - fraction) ** 2)) - (
+        return (math.sqrt(max(0.0, nose_radius ** 2 - (1 - fraction) ** 2)) - (
             nose_radius - radius_ratio
-        )
+        )) / radius_ratio
     return fraction
 
 
@@ -400,30 +444,83 @@ def load_ork(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
     if rocket is None:
         raise ValueError(f"OpenRocket file has no rocket definition: {path}")
 
-    builder = _MeshBuilder()
+    parts = []
     rendered = 0
 
+    def add_part(builder: _MeshBuilder, element: ET.Element, tag: str) -> None:
+        mesh = builder.polydata()
+        if mesh.GetNumberOfPoints() == 0 or mesh.GetNumberOfCells() == 0:
+            raise ValueError(f"{_component_label(element)} produced no readable geometry.")
+        if reduction:
+            decimator = vtk.vtkQuadricDecimation()
+            decimator.SetInputData(mesh)
+            decimator.SetTargetReduction(reduction)
+            decimator.Update()
+            mesh = decimator.GetOutput()
+            if mesh is None or mesh.GetNumberOfCells() == 0:
+                raise ValueError(f"Mesh reduction produced no triangles for {_component_label(element)}.")
+        parts.append((mesh, element.findtext("name") or tag, tag))
+
+    def stage_layout(stage: ET.Element, stage_start: float) -> tuple[dict[ET.Element, float], float]:
+        children_element = stage.find("subcomponents")
+        children = list(children_element) if children_element is not None else []
+        axial_components = {"bodytube", "nosecone", "transition"}
+        nominal_length = sum(
+            _component_length(child)
+            for child in children
+            if child.tag.lower() in axial_components and child.tag.lower() != "nosecone"
+        )
+        cursor = stage_start
+        positions = {}
+        for child in children:
+            tag = child.tag.lower()
+            if tag not in axial_components:
+                continue
+            length = _component_length(child)
+            position = child.find("axialoffset")
+            if position is None:
+                position = child.find("position")
+            if position is not None and position.text:
+                z = _axial_start(child, stage_start, nominal_length, length)
+            else:
+                z = cursor
+            positions[child] = z
+            if tag != "nosecone":
+                cursor = max(cursor, z + length)
+        return positions, cursor
+
     def visit(parent: ET.Element, parent_start: float, parent_length: float,
-              parent_outer: float | None = None, parent_inner: float | None = None) -> None:
+              parent_outer: float | None = None, parent_inner: float | None = None,
+              stage_positions: dict[ET.Element, float] | None = None) -> None:
         nonlocal rendered
         children_element = parent.find("subcomponents")
         if children_element is None:
             return
         children = list(children_element)
+        if parent.tag.lower() == "rocket":
+            stage_start = parent_start
+            for child in children:
+                if child.tag.lower() == "stage":
+                    positions, stage_end = stage_layout(child, stage_start)
+                    visit(child, stage_start, stage_end - stage_start,
+                          parent_outer, parent_inner, positions)
+                    stage_start = stage_end
+                else:
+                    visit(child, parent_start, parent_length, parent_outer, parent_inner)
+            return
         sibling_radius = _direct_sibling_radius(children)
         motor_radii = [
             radius for child in children if child.tag.lower() == "innertube"
             for radius in [_number(child, "outerradius", _component_label(child))]
             if radius is not None and radius > 0
         ]
-        ring_inner_fallback = max(motor_radii, default=0.0)
-
         for element in children:
             tag = element.tag.lower()
+            builder = _MeshBuilder()
             label = _component_label(element)
             finset = tag in {"trapezoidfinset", "ellipticalfinset", "freeformfinset"}
             supported = tag in {
-                "bodytube", "nosecone", "innertube", "centeringring", "bulkhead",
+                "bodytube", "nosecone", "transition", "innertube", "centeringring", "bulkhead",
                 "trapezoidfinset", "ellipticalfinset", "freeformfinset",
             }
             if finset:
@@ -456,10 +553,14 @@ def load_ork(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
                 for index in range(int(count)):
                     angle = first_angle + 2 * math.pi * index / int(count)
                     builder.fin(outline, z, fin_radius, angle, thickness, cant)
+                add_part(builder, element, tag)
                 rendered += 1
                 continue
             length = _component_length(element) if supported else 0.0
-            z = _axial_start(element, parent_start, parent_length, length) if supported else parent_start
+            if stage_positions is not None and element in stage_positions:
+                z = stage_positions[element]
+            else:
+                z = _axial_start(element, parent_start, parent_length, length) if supported else parent_start
             x, y = _radial_center(element) if supported else (0.0, 0.0)
             outer = None
             inner = None
@@ -477,7 +578,11 @@ def load_ork(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
                 builder.annular_cylinder(outer, inner, length, z, x, y)
             elif tag == "centeringring":
                 outer = _radius(element, ("outerradius",), label, parent_inner)
-                inner = _radius(element, ("innerradius",), label, ring_inner_fallback)
+                inner_fallback = max(
+                    (radius for radius in motor_radii if radius < outer),
+                    default=None,
+                )
+                inner = _radius(element, ("innerradius",), label, inner_fallback)
                 if inner >= outer:
                     raise ValueError(f"Inner radius must be smaller than outer radius on {label}.")
                 for instance_z in _instance_positions(element, z, label):
@@ -496,8 +601,18 @@ def load_ork(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
                 if shape == "power" and parameter <= 0:
                     raise ValueError(f"Nose cone shape parameter must be positive on {label}.")
                 builder.nose_cone(outer, length, z, x, y, shape, parameter)
+            elif tag == "transition":
+                fore = _radius(element, ("foreradius",), label, parent_inner)
+                outer = _radius(element, ("aftradius",), label, parent_outer)
+                thickness = _number(element, "thickness", label)
+                if thickness is None or thickness < 0 or thickness >= min(fore, outer):
+                    raise ValueError(
+                        f"{label} must have a wall thickness from 0 up to (but not including) its end radii."
+                    )
+                builder.tapered_tube(fore, outer, thickness, length, z, x, y)
 
             if supported:
+                add_part(builder, element, tag)
                 rendered += 1
                 child_outer = outer if outer is not None else parent_outer
                 child_inner = inner if inner is not None else parent_inner
@@ -509,21 +624,33 @@ def load_ork(path: Path, reduction: float = 0.0) -> vtk.vtkActor:
     if rendered == 0:
         raise ValueError("OpenRocket file contains none of the supported components.")
 
-    mesh = builder.polydata()
+    append = vtk.vtkAppendPolyData()
+    components = []
+    start = 0
+    for part, name, tag in parts:
+        count = part.GetNumberOfCells()
+        color = _COMPONENT_COLORS.get(tag, _DEFAULT_COLOR)
+        colors = vtk.vtkUnsignedCharArray()
+        colors.SetName("Component colors")
+        colors.SetNumberOfComponents(3)
+        colors.SetNumberOfTuples(count)
+        for cell in range(count):
+            colors.SetTuple3(cell, *color)
+        part.GetCellData().SetScalars(colors)
+        components.append(ComponentAppearance(name, tag, start, count, color))
+        start += count
+        append.AddInputData(part)
+    append.Update()
+    mesh = append.GetOutput()
     if mesh.GetNumberOfPoints() == 0 or mesh.GetNumberOfCells() == 0:
         raise ValueError("OpenRocket components produced no readable geometry.")
-    if reduction:
-        decimator = vtk.vtkQuadricDecimation()
-        decimator.SetInputData(mesh)
-        decimator.SetTargetReduction(reduction)
-        decimator.Update()
-        mesh = decimator.GetOutput()
-        if mesh is None or mesh.GetNumberOfCells() == 0:
-            raise ValueError("Mesh reduction produced no triangles.")
     mapper = vtk.vtkPolyDataMapper()
     mapper.SetInputData(mesh)
+    mapper.SetScalarModeToUseCellData()
+    mapper.SetColorModeToDirectScalars()
     actor = vtk.vtkActor()
     actor.SetMapper(mapper)
+    actor.zenith_components = components
     actor.GetProperty().SetColor(0.35, 0.72, 0.95)
     actor.GetProperty().SetInterpolationToPhong()
     actor.SetOrigin(mesh.GetCenter())

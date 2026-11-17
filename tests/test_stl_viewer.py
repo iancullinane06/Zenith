@@ -4,7 +4,7 @@ from pathlib import Path
 
 import vtk
 
-from stl_viewer import apply_motion, load_mesh, load_model
+from zenith.viewer import apply_motion, load_mesh, load_model
 
 
 class MeshLoadingTests(unittest.TestCase):

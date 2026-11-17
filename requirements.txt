@@ -1,5 +1,6 @@
 mediapipe>=0.10.14,<0.11
 numpy>=1.26,<2
 opencv-contrib-python>=4.8,<5
+PyQt5>=5.15,<6
 scikit-learn>=1.4,<2
 vtk>=9.3,<10
